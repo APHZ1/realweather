@@ -2,8 +2,11 @@
   "schemaVersion": 1,
   "id": "realweather",
   "version": "0.1.0",
-  "name": "Real Weather",
+  "name": "Real Seasons",
   "environment": "*",
-  "entrypoints": { "main": ["com.example.realweather.RealWeather"] },
+  "entrypoints": {
+    "main": ["com.example.realweather.RealWeather"],
+    "client": ["com.example.realweather.SeasonColors"]
+  },
   "depends": { "minecraft": "1.20.1", "fabricloader": ">=0.15.0", "fabric-api": "*", "java": ">=17" }
 }
