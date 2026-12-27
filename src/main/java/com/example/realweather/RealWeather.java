@@ -33,12 +33,41 @@ public class RealWeather implements ModInitializer {
     static final int DAYS = 8;
     static final Block LEAF_PILE = new CarpetBlock(AbstractBlock.Settings.copy(Blocks.MOSS_CARPET).replaceable());
 
+    enum Sky { CLEAR, RAIN, STORM } // in winter, RAIN and STORM fall as snow
+
+    private Sky forced = Sky.CLEAR;
+    private long forcedDay = -1;
     private int blizzardSeconds = 0;
     private final ArrayDeque<BlockPos> avalanche = new ArrayDeque<>();
     private final Set<BlockPos> fires = new HashSet<>();
 
     static Season season(long day) { return Season.values()[(int) ((day / DAYS) % 4)]; }
     static int dayInSeason(long day) { return (int) (day % DAYS); }
+
+    private static int roll(long day, long salt) {
+        return (int) ((((day + salt) * 0x9E3779B97F4A7C15L) >>> 33) % 100);
+    }
+
+    private Sky sky(long day) {
+        if (day == forcedDay) return forced;
+        int r = roll(day, 1);
+        return switch (season(day)) {
+            case WINTER -> dayInSeason(day) == 0 || r < 45 ? Sky.RAIN : Sky.CLEAR;
+            case SPRING -> r < 10 ? Sky.STORM : r < 45 ? Sky.RAIN : Sky.CLEAR;
+            case SUMMER -> r < 20 ? Sky.STORM : r < 30 ? Sky.RAIN : Sky.CLEAR;
+            case AUTUMN -> r < 5 ? Sky.STORM : r < 40 ? Sky.RAIN : Sky.CLEAR;
+        };
+    }
+
+    // Mostly from the west, but it changes from day to day
+    private static Direction wind(long day) {
+        Direction[] choices = {Direction.EAST, Direction.EAST, Direction.NORTH, Direction.SOUTH, Direction.WEST};
+        return choices[roll(day, 99) % choices.length];
+    }
+
+    private static boolean cold(ServerWorld world, BlockPos pos) {
+        return world.getBiome(pos).value().getTemperature() < 0.9f;
+    }
 
     @Override
     public void onInitialize() {
@@ -48,9 +77,20 @@ public class RealWeather implements ModInitializer {
             CommandManager.literal("rw").requires(s -> s.hasPermissionLevel(2))
                 .then(CommandManager.literal("info").executes(c -> {
                     long day = c.getSource().getServer().getOverworld().getTimeOfDay() / 24000L;
-                    c.getSource().sendFeedback(() -> Text.literal(season(day) + ", day " + (dayInSeason(day) + 1)), false);
+                    c.getSource().sendFeedback(() -> Text.literal(season(day) + ", day " + (dayInSeason(day) + 1) + ", " + sky(day) + ", wind toward " + wind(day)), false);
                     return 1;
                 }))
+                .then(CommandManager.literal("weather").then(CommandManager.argument("type", StringArgumentType.word()).executes(c -> {
+                    try {
+                        forced = Sky.valueOf(StringArgumentType.getString(c, "type").toUpperCase(Locale.ROOT));
+                    } catch (IllegalArgumentException e) {
+                        c.getSource().sendError(Text.literal("Use clear, rain or storm"));
+                        return 0;
+                    }
+                    forcedDay = c.getSource().getServer().getOverworld().getTimeOfDay() / 24000L;
+                    c.getSource().sendFeedback(() -> Text.literal("Today: " + forced), false);
+                    return 1;
+                })))
                 .then(CommandManager.literal("blizzard").executes(c -> {
                     blizzardSeconds = 180;
                     c.getSource().sendFeedback(() -> Text.literal("Blizzard (winter only)"), false);
@@ -75,22 +115,27 @@ public class RealWeather implements ModInitializer {
 
     private void tick(ServerWorld world) {
         if (world.getRegistryKey() != World.OVERWORLD) return;
-        Season season = season(world.getTimeOfDay() / 24000L);
+        long day = world.getTimeOfDay() / 24000L;
+        Season season = season(day);
+        Sky sky = sky(day);
+        Direction wind = wind(day);
         Random random = world.getRandom();
         boolean blizzard = season == Season.WINTER && blizzardSeconds > 0;
 
         for (ServerPlayerEntity player : world.getPlayers()) {
             if (player.isSpectator()) continue;
-            if (season == Season.WINTER) cold(world, player, blizzard);
+            if (season == Season.WINTER) freeze(world, player, blizzard);
+            crackIce(world, player, season, day);
             checkSnowballs(world, player);
         }
         slideAvalanche(world);
         if (world.getTime() % 20 != 0) return;
 
         if (blizzardSeconds > 0) blizzardSeconds--;
-        else if (season == Season.WINTER && random.nextInt(400) == 0) blizzardSeconds = 90;
-        if (season == Season.WINTER) world.setWeather(0, 12000, true, false);
-        else if (season == Season.SUMMER) world.setWeather(12000, 0, false, false);
+        else if (season == Season.WINTER && sky != Sky.CLEAR && random.nextInt(400) == 0) blizzardSeconds = 90;
+        boolean snowing = season == Season.WINTER && (sky != Sky.CLEAR || blizzard);
+        boolean raining = season != Season.WINTER && sky != Sky.CLEAR;
+        world.setWeather(raining ? 0 : 12000, raining ? 12000 : 0, raining, raining && sky == Sky.STORM);
 
         Memory memory = Memory.get(world);
         for (ServerPlayerEntity player : world.getPlayers()) {
@@ -98,23 +143,23 @@ public class RealWeather implements ModInitializer {
                 int x = player.getBlockX() + random.nextInt(97) - 48;
                 int z = player.getBlockZ() + random.nextInt(97) - 48;
                 if (!world.isChunkLoaded(x >> 4, z >> 4)) continue;
-                column(world, memory, world.getTopPosition(Heightmap.Type.MOTION_BLOCKING, new BlockPos(x, 0, z)), season, random);
+                column(world, memory, world.getTopPosition(Heightmap.Type.MOTION_BLOCKING, new BlockPos(x, 0, z)), season, snowing, raining, wind, random);
             }
-            if (season == Season.AUTUMN || blizzard)
-                world.spawnParticles(player, blizzard ? ParticleTypes.SNOWFLAKE
+            if (season == Season.AUTUMN || snowing)
+                world.spawnParticles(player, snowing ? ParticleTypes.SNOWFLAKE
                         : new BlockStateParticleEffect(ParticleTypes.BLOCK, Blocks.PODZOL.getDefaultState()),
-                    false, player.getX(), player.getY() + 5, player.getZ(), blizzard ? 400 : 60, 12, 3, 12, 0.05);
+                    false, player.getX(), player.getY() + 5, player.getZ(), blizzard ? 400 : snowing ? 120 : 60, 12, 3, 12, 0.05);
         }
         if (season == Season.SPRING) regrow(world, memory, random);
         if (season == Season.SUMMER) {
             removeFlood(world, memory, random);
-            summerFire(world, memory, random);
+            summerFire(world, memory, sky == Sky.CLEAR && dayInSeason(day) >= 3, raining, wind, random);
         }
         if (season == Season.AUTUMN || season == Season.SPRING) regrowForest(world, memory, random);
         memory.markDirty();
     }
 
-    private void cold(ServerWorld world, ServerPlayerEntity player, boolean blizzard) {
+    private void freeze(ServerWorld world, ServerPlayerEntity player, boolean blizzard) {
         if (player.isCreative()) return;
         BlockPos pos = player.getBlockPos();
         // Torches and fire keep you warm
@@ -126,27 +171,31 @@ public class RealWeather implements ModInitializer {
         }
     }
 
-    private void column(ServerWorld world, Memory memory, BlockPos air, Season season, Random random) {
+    private void column(ServerWorld world, Memory memory, BlockPos air, Season season, boolean snowing, boolean raining,
+                        Direction wind, Random random) {
         BlockPos ground = air.down();
         BlockState top = world.getBlockState(ground);
         BlockState here = world.getBlockState(air);
 
         if (season == Season.WINTER) {
             if (top.isOf(Blocks.WATER) && top.getFluidState().isStill()) {
-                if (random.nextInt(3) == 0) world.setBlockState(ground, Blocks.ICE.getDefaultState());
+                if (cold(world, ground) && random.nextInt(3) == 0) world.setBlockState(ground, Blocks.ICE.getDefaultState());
                 return;
             }
-            // Wind blows east: snow drifts against walls and leaves bare grass behind them
-            if (solid(world, air.west()) && random.nextInt(5) != 0) return;
-            addSnow(world, air);
-            if (solid(world, air.east())) addSnow(world, air);
-            collapseRoof(world, air);
+            if (snowing && cold(world, air)) {
+                // Snow drifts against walls facing the wind and leaves bare grass behind them
+                if (solid(world, air.offset(wind.getOpposite())) && random.nextInt(5) != 0) return;
+                addSnow(world, air);
+                if (solid(world, air.offset(wind))) addSnow(world, air);
+                collapseRoof(world, air);
+            } else if (here.isOf(Blocks.SNOW) && world.isDay() && !shaded(world, air) && random.nextInt(12) == 0) {
+                melt(world, air, here); // winter sun thins the snow slowly
+            }
             slide(world, air);
         } else {
-            if (here.isOf(Blocks.SNOW) && world.isDay() && (season == Season.SUMMER || !shaded(world, air) || random.nextInt(6) == 0)) {
-                int layers = here.get(SnowBlock.LAYERS);
-                if (layers > 1) world.setBlockState(air, here.with(SnowBlock.LAYERS, layers - 1));
-                else world.removeBlock(air, false);
+            if (here.isOf(Blocks.SNOW) && (raining || world.isDay())
+                    && (season == Season.SUMMER || raining || !shaded(world, air) || random.nextInt(6) == 0)) {
+                melt(world, air, here);
                 if (season == Season.SPRING) flood(world, memory, air, random);
             }
             if (top.isOf(Blocks.ICE) && random.nextInt(3) == 0) world.setBlockState(ground, Blocks.WATER.getDefaultState());
@@ -163,8 +212,24 @@ public class RealWeather implements ModInitializer {
                 && !top.isOf(Blocks.SPRUCE_LEAVES) && random.nextInt(8) == 0) {
             memory.leaves.put(ground.asLong(), Block.getRawIdFromState(top));
             world.removeBlock(ground, false);
-            dropLeaf(world, ground, random);
+            dropLeaf(world, ground, wind, random);
         }
+    }
+
+    private static void melt(ServerWorld world, BlockPos pos, BlockState snow) {
+        int layers = snow.get(SnowBlock.LAYERS);
+        if (layers > 1) world.setBlockState(pos, snow.with(SnowBlock.LAYERS, layers - 1));
+        else world.removeBlock(pos, false);
+    }
+
+    // New or thawing ice can break under someone who runs on it
+    private static void crackIce(ServerWorld world, ServerPlayerEntity player, Season season, long day) {
+        boolean thin = season == Season.SPRING || (season == Season.WINTER && dayInSeason(day) < 2);
+        if (!thin || player.isCreative() || !player.isSprinting() || world.getTime() % 10 != 0) return;
+        BlockPos under = player.getBlockPos().down();
+        if (world.getBlockState(under).isOf(Blocks.ICE) && world.getBlockState(under.down()).isOf(Blocks.WATER)
+                && world.getRandom().nextInt(3) == 0)
+            world.breakBlock(under, false);
     }
 
     private static boolean solid(ServerWorld world, BlockPos pos) {
@@ -277,11 +342,11 @@ public class RealWeather implements ModInitializer {
         return water < 40;
     }
 
-    private static void dropLeaf(ServerWorld world, BlockPos from, Random random) {
-        // Wind carries the leaf east until something stops it
+    private static void dropLeaf(ServerWorld world, BlockPos from, Direction wind, Random random) {
+        // Wind carries the leaf until something stops it
         BlockPos pos = world.getTopPosition(Heightmap.Type.MOTION_BLOCKING, from.add(random.nextInt(3) - 1, 0, random.nextInt(3) - 1));
         for (int i = 0; i < 6; i++) {
-            BlockPos next = world.getTopPosition(Heightmap.Type.MOTION_BLOCKING, pos.east());
+            BlockPos next = world.getTopPosition(Heightmap.Type.MOTION_BLOCKING, pos.offset(wind));
             if (next.getY() > pos.getY()) break;
             pos = next;
         }
@@ -298,9 +363,15 @@ public class RealWeather implements ModInitializer {
         }
     }
 
-    private void summerFire(ServerWorld world, Memory memory, Random random) {
+    private void summerFire(ServerWorld world, Memory memory, boolean drySpell, boolean raining,
+                            Direction wind, Random random) {
+        if (raining) { // rain puts wildfires out
+            for (BlockPos fire : fires)
+                if (world.getBlockState(fire).isOf(Blocks.FIRE)) world.removeBlock(fire, false);
+            fires.clear();
+        }
         for (ServerPlayerEntity player : world.getPlayers()) {
-            if (random.nextInt(240) != 0) continue;
+            if (!drySpell || random.nextInt(240) != 0) continue;
             BlockPos pos = world.getTopPosition(Heightmap.Type.MOTION_BLOCKING,
                 player.getBlockPos().add(random.nextInt(65) - 32, 0, random.nextInt(65) - 32));
             LightningEntity bolt = EntityType.LIGHTNING_BOLT.create(world);
@@ -312,13 +383,13 @@ public class RealWeather implements ModInitializer {
                 fires.add(pos);
             }
         }
-        // Wind drives the fire east; water stops it
+        // Wind drives the fire; water stops it
         for (BlockPos fire : new ArrayList<>(fires)) {
             if (world.getBlockState(fire.down()).isOf(Blocks.GRASS_BLOCK)) {
                 world.setBlockState(fire.down(), Blocks.COARSE_DIRT.getDefaultState());
                 memory.burned.add(fire.down().asLong());
             }
-            BlockPos next = world.getTopPosition(Heightmap.Type.MOTION_BLOCKING, fire.add(1, 0, random.nextInt(3) - 1));
+            BlockPos next = world.getTopPosition(Heightmap.Type.MOTION_BLOCKING, fire.offset(wind).offset(wind.rotateYClockwise(), random.nextInt(3) - 1));
             BlockState ground = world.getBlockState(next.down());
             if (fires.size() < 200 && (ground.isOf(Blocks.GRASS_BLOCK) || ground.getBlock() instanceof LeavesBlock)
                     && world.getBlockState(next).isReplaceable() && world.getFluidState(next).isEmpty()) {
